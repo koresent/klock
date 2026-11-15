@@ -110,3 +110,13 @@ jobs:
             release-artifacts/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trigger pkg-repo rebuild
+        if: github.event_name != 'pull_request'
+        run: |
+          gh api repos/koresent/pkg-repo/dispatches \
+            -f event_type=package-updated \
+            -F client_payload[package]=klock \
+            -F client_payload[commit]=${{ github.sha }}
+        env:
+          GH_TOKEN: ${{ secrets.REPO_DISPATCH_TOKEN }}
