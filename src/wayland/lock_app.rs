@@ -58,6 +58,7 @@ pub struct SurfaceView {
     pub has_drawn_visible: bool,
     pub frame_pending: bool,
     pub needs_redraw: bool,
+    pub configured: bool,
     pub pool: SlotPool,
 }
 
@@ -217,12 +218,13 @@ impl LockApp {
                     output: None,
                     _lock_surface: None,
                     window: Some(window),
-                    width: 960,
-                    height: 540,
+                    width: 0,
+                    height: 0,
                     is_primary: true,
                     has_drawn_visible: false,
                     frame_pending: false,
                     needs_redraw: false,
+                    configured: false,
                     pool,
                 },
             );
@@ -290,12 +292,13 @@ impl LockApp {
                 output: Some(output.clone()),
                 _lock_surface: Some(lock_surface),
                 window: None,
-                width: 1920,
-                height: 1080,
+                width: 0,
+                height: 0,
                 is_primary: false,
                 has_drawn_visible: false,
                 frame_pending: false,
                 needs_redraw: false,
+                configured: false,
                 pool,
             },
         );
@@ -332,7 +335,7 @@ impl LockApp {
 
         if matched_id.is_none() {
             for (id, view) in &self.surfaces {
-                let is_landscape = if view.width > 0 && view.height > 0 {
+                let is_landscape = if view.configured && view.width > 0 && view.height > 0 {
                     view.width >= view.height
                 } else if let Some(ref out) = view.output
                     && let Some(info) = self.output_state.info(out)
@@ -413,6 +416,9 @@ impl LockApp {
             .surfaces
             .iter_mut()
             .filter_map(|(id, v)| {
+                if !v.configured {
+                    return None;
+                }
                 if !fading && !v.is_primary && v.has_drawn_visible {
                     return None;
                 }
@@ -435,7 +441,7 @@ impl LockApp {
             None => return,
         };
 
-        if view.width == 0 || view.height == 0 {
+        if !view.configured || view.width == 0 || view.height == 0 {
             return;
         }
 
@@ -593,16 +599,25 @@ impl SessionLockHandler for LockApp {
     ) {
         let (w, h) = configure.new_size;
         let id = session_lock_surface.wl_surface().id().protocol_id();
-        if let Some(view) = self.surfaces.get_mut(&id)
-            && (view.width != w || view.height != h)
-        {
-            view.width = w;
-            view.height = h;
-            view.has_drawn_visible = false;
+        let mut size_changed = false;
+        if let Some(view) = self.surfaces.get_mut(&id) {
+            view.configured = true;
+            if view.width != w || view.height != h {
+                view.width = w;
+                view.height = h;
+                view.has_drawn_visible = false;
+                size_changed = true;
+            }
         }
-        self.ui.warm_cache(&self.cfg, w, h);
+        if w > 0 && h > 0 {
+            self.ui.warm_cache(&self.cfg, w, h);
+        }
         self.update_primary_surface();
-        self.redraw_surface(id);
+        if size_changed {
+            self.redraw_all();
+        } else {
+            self.redraw_surface(id);
+        }
     }
 }
 
@@ -623,10 +638,13 @@ impl WindowHandler for LockApp {
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(540);
 
         for view in self.surfaces.values_mut() {
-            if view.window.is_some() && (view.width != new_w || view.height != new_h) {
-                view.width = new_w;
-                view.height = new_h;
-                view.has_drawn_visible = false;
+            if view.window.is_some() {
+                view.configured = true;
+                if view.width != new_w || view.height != new_h {
+                    view.width = new_w;
+                    view.height = new_h;
+                    view.has_drawn_visible = false;
+                }
             }
         }
         self.ui.warm_cache(&self.cfg, new_w, new_h);
@@ -826,8 +844,10 @@ impl LockApp {
     fn compute_card_rects(&self) -> Option<(tiny_skia::Rect, tiny_skia::Rect, tiny_skia::Rect)> {
         let primary_view = self.surfaces.values().find(|v| v.is_primary);
         let (screen_w, screen_h) = match primary_view {
-            Some(v) => (v.width as f32, v.height as f32),
-            None => (1920.0, 1080.0),
+            Some(v) if v.configured && v.width > 0 && v.height > 0 => {
+                (v.width as f32, v.height as f32)
+            }
+            _ => (1920.0, 1080.0),
         };
 
         let card_w = self.cfg.card.width;
@@ -935,12 +955,17 @@ impl CompositorHandler for LockApp {
         let id = surface.id().protocol_id();
         let should_redraw = if let Some(view) = self.surfaces.get_mut(&id) {
             view.frame_pending = false;
-            let fading = self.fade.phase != FadePhase::Visible;
-            if !fading && !view.is_primary && view.has_drawn_visible {
+            if !view.configured {
                 view.needs_redraw = false;
                 false
             } else {
-                view.needs_redraw
+                let fading = self.fade.phase != FadePhase::Visible;
+                if !fading && !view.is_primary && view.has_drawn_visible {
+                    view.needs_redraw = false;
+                    false
+                } else {
+                    view.needs_redraw
+                }
             }
         } else {
             false
@@ -1002,8 +1027,24 @@ impl OutputHandler for LockApp {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.surfaces
-            .retain(|_, v| v.output.as_ref() != Some(&output));
+        let removed_ids: Vec<u32> = self
+            .surfaces
+            .iter()
+            .filter(|(_, v)| v.output.as_ref() == Some(&output))
+            .map(|(id, _)| *id)
+            .collect();
+
+        for id in removed_ids {
+            if let Some(mut view) = self.surfaces.remove(&id) {
+                if let Some(lock_surface) = view._lock_surface.take() {
+                    drop(lock_surface);
+                }
+                if view.window.is_none() {
+                    view.surface.destroy();
+                }
+            }
+        }
+
         self.update_primary_surface();
         self.redraw_all();
     }
@@ -1025,3 +1066,20 @@ impl ProvidesRegistryState for LockApp {
 smithay_client_toolkit::delegate_registry!(LockApp);
 wayland_client::delegate_noop!(LockApp: ignore wl_buffer::WlBuffer);
 smithay_client_toolkit::delegate_dispatch2!(LockApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rect_contains_bounds() {
+        let rect = tiny_skia::Rect::from_xywh(10.0, 20.0, 100.0, 50.0).unwrap();
+        assert!(rect_contains(rect, 10.0, 20.0));
+        assert!(rect_contains(rect, 60.0, 45.0));
+        assert!(rect_contains(rect, 110.0, 70.0));
+        assert!(!rect_contains(rect, 9.9, 20.0));
+        assert!(!rect_contains(rect, 10.0, 19.9));
+        assert!(!rect_contains(rect, 110.1, 70.0));
+        assert!(!rect_contains(rect, 60.0, 70.1));
+    }
+}
