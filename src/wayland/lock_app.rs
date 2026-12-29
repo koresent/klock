@@ -504,6 +504,13 @@ impl LockApp {
                 }
             };
 
+        let expected_len = (w as usize) * (h as usize) * 4;
+        let canvas = if canvas.len() > expected_len {
+            &mut canvas[..expected_len]
+        } else {
+            canvas
+        };
+
         let mut pixmap = match PixmapMut::from_bytes(canvas, w, h) {
             Some(p) => p,
             None => {
