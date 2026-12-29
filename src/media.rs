@@ -189,7 +189,88 @@ fn query_best_player() -> Option<MediaSnapshot> {
             snapshots.push(snap);
         }
     }
-    pick_best_player(snapshots)
+    let mut best = pick_best_player(snapshots)?;
+    if best.art_url.is_none() {
+        best.art_url = query_noctalia_art_url(&best.bus_name);
+    }
+    Some(best)
+}
+
+/// Falls back to Noctalia's cached MPRIS state because Firefox/Zen sometimes omits
+/// `mpris:artUrl` from subsequent `Get("Metadata")` polls after emitting it in a signal.
+fn query_noctalia_art_url(expected_bus: &str) -> Option<String> {
+    let out = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "dev.noctalia.Mpris",
+            "/dev/noctalia/Mpris",
+            "dev.noctalia.Mpris",
+            "GetActivePlayer",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_noctalia_art_url(&stdout, expected_bus)
+}
+
+pub fn parse_noctalia_art_url(output: &str, expected_bus: &str) -> Option<String> {
+    let mut chars = output.chars().peekable();
+    if read_token(&mut chars) != "ba{sv}" {
+        return None;
+    }
+    if read_token(&mut chars) != "true" {
+        return None;
+    }
+    let count: usize = read_token(&mut chars).parse().ok()?;
+    let mut bus_name = None;
+    let mut art_url = None;
+
+    for _ in 0..count {
+        skip_ws(&mut chars);
+        if chars.next() != Some('"') {
+            break;
+        }
+        let key = read_quoted_string(&mut chars);
+        let sig = read_token(&mut chars);
+
+        match sig.as_str() {
+            "s" | "o" => {
+                skip_ws(&mut chars);
+                if chars.next() != Some('"') {
+                    break;
+                }
+                let val = read_quoted_string(&mut chars);
+                match key.as_str() {
+                    "bus_name" => bus_name = Some(val),
+                    "art_url" if !val.trim().is_empty() => art_url = Some(val),
+                    _ => {}
+                }
+            }
+            "as" => {
+                let len: usize = read_token(&mut chars).parse().ok()?;
+                for _ in 0..len {
+                    skip_ws(&mut chars);
+                    if chars.next() != Some('"') {
+                        return None;
+                    }
+                    let _ = read_quoted_string(&mut chars);
+                }
+            }
+            _ => {
+                let _ = read_token(&mut chars);
+            }
+        }
+    }
+
+    if bus_name.as_deref() == Some(expected_bus) {
+        art_url
+    } else {
+        None
+    }
 }
 
 fn query_player(bus_name: &str) -> Option<MediaSnapshot> {
@@ -572,5 +653,25 @@ b true
         assert_eq!(snap.status, PlaybackStatus::Paused);
         assert!(snap.title.is_empty());
         assert!(snap.can_go_previous);
+    }
+
+    #[test]
+    fn test_parse_noctalia_art_url() {
+        let raw = r#"ba{sv} true 6 "album" s "Built from War" "art_url" s "file:///home/u/.config/zen/firefox-mpris/2377_249.png" "artists" as 1 "Upon A Burning Body" "bus_name" s "org.mpris.MediaPlayer2.firefox.instance_1_62" "can_play" b true "title" s "Extermination""#;
+        assert_eq!(
+            parse_noctalia_art_url(raw, "org.mpris.MediaPlayer2.firefox.instance_1_62").as_deref(),
+            Some("file:///home/u/.config/zen/firefox-mpris/2377_249.png")
+        );
+        assert_eq!(
+            parse_noctalia_art_url(raw, "org.mpris.MediaPlayer2.other"),
+            None
+        );
+        assert_eq!(
+            parse_noctalia_art_url(
+                "ba{sv} false 0",
+                "org.mpris.MediaPlayer2.firefox.instance_1_62"
+            ),
+            None
+        );
     }
 }
