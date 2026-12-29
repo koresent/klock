@@ -98,5 +98,12 @@ wallpaper:
   blur_sigma: 0.0
   solid_color: "#1d2021"
 
+media:
+  enabled: true
+  gap: 16
+  height: 76
+  show_artwork: true
+  artwork_size: 48
+
 keyboard:
   show_capslock_warning: true

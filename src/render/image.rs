@@ -123,6 +123,55 @@ pub fn render_circular_avatar(
     Ok(pixmap)
 }
 
+pub fn render_rounded_artwork(img: &DynamicImage, size: u32, radius: f32) -> Result<Pixmap> {
+    if size == 0 {
+        anyhow::bail!("Invalid artwork size");
+    }
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        anyhow::bail!("Invalid source artwork dimensions");
+    }
+
+    let scale = (size as f32 / src_w as f32).max(size as f32 / src_h as f32);
+    let scaled_w = (src_w as f32 * scale).round().max(size as f32) as u32;
+    let scaled_h = (src_h as f32 * scale).round().max(size as f32) as u32;
+    let resized = img.resize_exact(scaled_w, scaled_h, image::imageops::FilterType::Lanczos3);
+    let crop_x = (scaled_w.saturating_sub(size)) / 2;
+    let crop_y = (scaled_h.saturating_sub(size)) / 2;
+    let cropped = resized.crop_imm(crop_x, crop_y, size, size);
+    let rgba = cropped.to_rgba8();
+
+    let mut pixmap = Pixmap::new(size, size).context("Failed to allocate artwork pixmap")?;
+    let r = radius.clamp(0.0, size as f32 / 2.0);
+    let half = size as f32 / 2.0;
+    let inner = half - r;
+
+    let src_raw = rgba.as_raw();
+    let dst_raw = pixmap.data_mut();
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = (x as f32 + 0.5 - half).abs() - inner;
+            let py = (y as f32 + 0.5 - half).abs() - inner;
+            let dist = px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0) - r;
+            let coverage = (0.5 - dist).clamp(0.0, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            if coverage <= 0.0 {
+                dst_raw[idx..idx + 4].fill(0);
+            } else {
+                let a = ((src_raw[idx + 3] as f32) * coverage).round() as u8;
+                let pm = a as f32 / 255.0;
+                dst_raw[idx] = (src_raw[idx] as f32 * pm).round() as u8;
+                dst_raw[idx + 1] = (src_raw[idx + 1] as f32 * pm).round() as u8;
+                dst_raw[idx + 2] = (src_raw[idx + 2] as f32 * pm).round() as u8;
+                dst_raw[idx + 3] = a;
+            }
+        }
+    }
+
+    Ok(pixmap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +186,18 @@ mod tests {
         let res_port = render_wallpaper(&img, 1440, 3440, 0.0, 0.0).unwrap();
         assert_eq!(res_port.width(), 1440);
         assert_eq!(res_port.height(), 3440);
+    }
+
+    #[test]
+    fn test_render_rounded_artwork_masks_corners() {
+        let img = DynamicImage::new_rgb8(160, 90);
+        let pix = render_rounded_artwork(&img, 48, 10.0).unwrap();
+        assert_eq!(pix.width(), 48);
+        assert_eq!(pix.height(), 48);
+        // Corner pixel should be transparent, center opaque.
+        assert_eq!(pix.data()[3], 0);
+        let center_idx = ((24 * 48 + 24) * 4) + 3;
+        assert_eq!(pix.data()[center_idx], 255);
+        assert!(render_rounded_artwork(&img, 0, 10.0).is_err());
     }
 }

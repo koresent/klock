@@ -41,10 +41,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{AuthResponse, AuthState, AuthWorker};
 use crate::config::Config;
+use crate::media::{MediaCommand, MediaSnapshot, MediaWorker, PlaybackStatus};
 use crate::render::animations::{CursorGlideState, FadeAnimation, ShakeAnimation, fade::FadePhase};
 use crate::render::{
-    CardUiState, UiRenderer, compute_card_height, compute_input_row_geometry, load_image,
-    render_circular_avatar,
+    CardUiState, MediaCardGeometry, MediaUiState, UiRenderer, compute_card_height,
+    compute_input_row_geometry, compute_media_card_geometry, load_image, render_circular_avatar,
+    render_rounded_artwork,
 };
 
 pub struct SurfaceView {
@@ -82,6 +84,9 @@ pub struct LockApp {
     pub current_cursor: CursorIcon,
     pub hover_peek: bool,
     pub hover_submit: bool,
+    pub hover_media_prev: bool,
+    pub hover_media_play: bool,
+    pub hover_media_next: bool,
     pub input_focused: bool,
     pub surfaces: HashMap<u32, SurfaceView>,
 
@@ -89,6 +94,8 @@ pub struct LockApp {
     pub ui: UiRenderer,
     pub auth_worker: AuthWorker,
     pub auth_state: AuthState,
+    pub media_worker: Option<MediaWorker>,
+    pub media: Option<MediaSnapshot>,
 
     pub display_name: String,
     pub password: Zeroizing<String>,
@@ -158,6 +165,11 @@ impl LockApp {
         }
 
         let auth_worker = AuthWorker::spawn(mock_pam);
+        let media_worker = if cfg.media.enabled {
+            Some(MediaWorker::spawn(cfg.media.show_artwork))
+        } else {
+            None
+        };
         let glide = CursorGlideState::new(cfg.input.cursor_glide.duration_ms);
         let display_name = cfg.user.resolve_display_name();
 
@@ -179,12 +191,17 @@ impl LockApp {
             current_cursor: CursorIcon::Default,
             hover_peek: false,
             hover_submit: false,
+            hover_media_prev: false,
+            hover_media_play: false,
+            hover_media_next: false,
             input_focused: true,
             surfaces: HashMap::new(),
             cfg,
             ui,
             auth_worker,
             auth_state: AuthState::Idle,
+            media_worker,
+            media: None,
             display_name,
             password: Zeroizing::new(String::new()),
             reveal_password: false,
@@ -396,6 +413,32 @@ impl LockApp {
             }
         }
 
+        let mut media_changed = false;
+        if let Some(ref worker) = self.media_worker
+            && let Some(update) = worker.try_recv()
+        {
+            if self.media != update.snapshot {
+                self.media = update.snapshot;
+                if self.media.is_none() {
+                    self.hover_media_prev = false;
+                    self.hover_media_play = false;
+                    self.hover_media_next = false;
+                }
+                media_changed = true;
+            }
+            if let Some(art_opt) = update.artwork_change {
+                let art_size = self
+                    .cfg
+                    .media
+                    .artwork_size
+                    .min(self.cfg.media.height.max(56.0) - 16.0)
+                    .max(28.0) as u32;
+                let pix = art_opt.and_then(|img| render_rounded_artwork(&img, art_size, 10.0).ok());
+                self.ui.set_artwork(pix);
+                media_changed = true;
+            }
+        }
+
         let fade_moving = self.fade.update();
         if self.fade.is_done() {
             self.unlock_and_exit();
@@ -405,7 +448,7 @@ impl LockApp {
         let glide_moving = self.glide.update();
         let shake_moving = self.shake.is_active();
 
-        if glide_moving || shake_moving || fade_moving {
+        if glide_moving || shake_moving || fade_moving || media_changed {
             self.redraw_all();
         }
     }
@@ -470,6 +513,17 @@ impl LockApp {
         };
 
         let char_count = self.password.chars().count();
+        let media_ui = self.media.as_ref().map(|m| MediaUiState {
+            title: &m.title,
+            artist: &m.artist,
+            is_playing: m.status == PlaybackStatus::Playing,
+            can_go_previous: m.can_go_previous,
+            can_go_next: m.can_go_next,
+            can_toggle: m.can_play || m.can_pause,
+            hover_prev: self.hover_media_prev,
+            hover_play: self.hover_media_play,
+            hover_next: self.hover_media_next,
+        });
         let state = CardUiState {
             display_name: &self.display_name,
             password_len: char_count,
@@ -483,6 +537,7 @@ impl LockApp {
             fade_opacity: self.fade.opacity(),
             glide: &self.glide,
             shake: &self.shake,
+            media: media_ui.as_ref(),
         };
 
         self.ui
@@ -535,6 +590,28 @@ impl LockApp {
     }
 
     pub fn handle_key(&mut self, event: KeyEvent) {
+        match event.keysym {
+            Keysym::XF86_AudioPlay | Keysym::XF86_AudioPause => {
+                if let Some(ref worker) = self.media_worker {
+                    worker.send(MediaCommand::PlayPause);
+                }
+                return;
+            }
+            Keysym::XF86_AudioNext => {
+                if let Some(ref worker) = self.media_worker {
+                    worker.send(MediaCommand::Next);
+                }
+                return;
+            }
+            Keysym::XF86_AudioPrev => {
+                if let Some(ref worker) = self.media_worker {
+                    worker.send(MediaCommand::Previous);
+                }
+                return;
+            }
+            _ => {}
+        }
+
         self.input_focused = true;
         match event.keysym {
             Keysym::Return | Keysym::KP_Enter => {
@@ -816,9 +893,17 @@ impl PointerHandler for LockApp {
                     self.update_pointer_hover(px, py);
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hover_peek || self.hover_submit {
+                    if self.hover_peek
+                        || self.hover_submit
+                        || self.hover_media_prev
+                        || self.hover_media_play
+                        || self.hover_media_next
+                    {
                         self.hover_peek = false;
                         self.hover_submit = false;
+                        self.hover_media_prev = false;
+                        self.hover_media_play = false;
+                        self.hover_media_next = false;
                         self.redraw_all();
                     }
                     self.set_cursor_icon(CursorIcon::Default);
@@ -866,6 +951,20 @@ impl LockApp {
         Some(compute_input_row_geometry(card_rect, &self.cfg, content_y))
     }
 
+    fn compute_media_geometry(&self) -> Option<MediaCardGeometry> {
+        if !self.cfg.media.enabled || self.media.is_none() {
+            return None;
+        }
+        let primary_view = self.surfaces.values().find(|v| v.is_primary);
+        let (screen_w, screen_h) = match primary_view {
+            Some(v) => (v.width as f32, v.height as f32),
+            None => (1920.0, 1080.0),
+        };
+        let card_h = compute_card_height(&self.cfg, self.capslock);
+        let card_y = ((screen_h - card_h) / 2.0).round();
+        compute_media_card_geometry(screen_w, card_y, &self.cfg)
+    }
+
     fn set_cursor_icon(&mut self, icon: CursorIcon) {
         if self.current_cursor != icon {
             self.current_cursor = icon;
@@ -884,7 +983,19 @@ impl LockApp {
         let over_submit = rect_contains(submit_rect, px, py);
         let over_input = rect_contains(input_rect, px, py);
 
-        let desired_cursor = if over_peek || over_submit {
+        let (over_prev, over_play, over_next) = if let Some(ref m) = self.media
+            && let Some(geo) = self.compute_media_geometry()
+        {
+            (
+                m.can_go_previous && rect_contains(geo.prev_rect, px, py),
+                (m.can_play || m.can_pause) && rect_contains(geo.play_rect, px, py),
+                m.can_go_next && rect_contains(geo.next_rect, px, py),
+            )
+        } else {
+            (false, false, false)
+        };
+
+        let desired_cursor = if over_peek || over_submit || over_prev || over_play || over_next {
             CursorIcon::Pointer
         } else if over_input {
             CursorIcon::Text
@@ -893,14 +1004,40 @@ impl LockApp {
         };
         self.set_cursor_icon(desired_cursor);
 
-        if self.hover_peek != over_peek || self.hover_submit != over_submit {
+        if self.hover_peek != over_peek
+            || self.hover_submit != over_submit
+            || self.hover_media_prev != over_prev
+            || self.hover_media_play != over_play
+            || self.hover_media_next != over_next
+        {
             self.hover_peek = over_peek;
             self.hover_submit = over_submit;
+            self.hover_media_prev = over_prev;
+            self.hover_media_play = over_play;
+            self.hover_media_next = over_next;
             self.redraw_all();
         }
     }
 
     fn handle_pointer_click(&mut self, px: f32, py: f32) {
+        if let Some(ref m) = self.media
+            && let Some(geo) = self.compute_media_geometry()
+            && let Some(ref worker) = self.media_worker
+        {
+            if m.can_go_previous && rect_contains(geo.prev_rect, px, py) {
+                worker.send(MediaCommand::Previous);
+                return;
+            }
+            if (m.can_play || m.can_pause) && rect_contains(geo.play_rect, px, py) {
+                worker.send(MediaCommand::PlayPause);
+                return;
+            }
+            if m.can_go_next && rect_contains(geo.next_rect, px, py) {
+                worker.send(MediaCommand::Next);
+                return;
+            }
+        }
+
         let Some((input_rect, peek_rect, submit_rect)) = self.compute_card_rects() else {
             return;
         };

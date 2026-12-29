@@ -9,6 +9,28 @@ use tiny_skia::{
 };
 
 #[derive(Debug, Clone)]
+pub struct MediaUiState<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub is_playing: bool,
+    pub can_go_previous: bool,
+    pub can_go_next: bool,
+    pub can_toggle: bool,
+    pub hover_prev: bool,
+    pub hover_play: bool,
+    pub hover_next: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MediaCardGeometry {
+    pub card_rect: Rect,
+    pub artwork_rect: Option<Rect>,
+    pub prev_rect: Rect,
+    pub play_rect: Rect,
+    pub next_rect: Rect,
+}
+
+#[derive(Debug, Clone)]
 pub struct CardUiState<'a> {
     pub display_name: &'a str,
     pub password_len: usize,
@@ -22,6 +44,7 @@ pub struct CardUiState<'a> {
     pub fade_opacity: f32,
     pub glide: &'a CursorGlideState,
     pub shake: &'a ShakeAnimation,
+    pub media: Option<&'a MediaUiState<'a>>,
 }
 
 pub struct UiRenderer {
@@ -29,6 +52,7 @@ pub struct UiRenderer {
     source_wallpaper: Option<image::DynamicImage>,
     cached_wallpapers: HashMap<(u32, u32), Pixmap>,
     cached_avatar: Option<Pixmap>,
+    cached_artwork: Option<Pixmap>,
 }
 
 impl UiRenderer {
@@ -39,6 +63,7 @@ impl UiRenderer {
             source_wallpaper: None,
             cached_wallpapers: HashMap::new(),
             cached_avatar: None,
+            cached_artwork: None,
         })
     }
 
@@ -49,6 +74,10 @@ impl UiRenderer {
 
     pub fn set_avatar(&mut self, pixmap: Pixmap) {
         self.cached_avatar = Some(pixmap);
+    }
+
+    pub fn set_artwork(&mut self, pixmap: Option<Pixmap>) {
+        self.cached_artwork = pixmap;
     }
 
     pub fn warm_cache(&mut self, cfg: &Config, target_w: u32, target_h: u32) {
@@ -100,15 +129,24 @@ impl UiRenderer {
         }
 
         if is_primary {
-            if cfg.clock.enabled {
-                self.draw_clock(target, cfg, screen_w, screen_h);
-            }
-
             let shake_x = state.shake.offset_x();
             let card_w = cfg.card.width;
             let card_h = compute_card_height(cfg, state.capslock);
             let card_x = ((screen_w - card_w) / 2.0 + shake_x).round();
             let card_y = ((screen_h - card_h) / 2.0).round();
+
+            let has_media = cfg.media.enabled && state.media.is_some();
+
+            if cfg.clock.enabled {
+                self.draw_clock(target, cfg, screen_w, screen_h, has_media);
+            }
+
+            if has_media
+                && let Some(media) = state.media
+                && let Some(geo) = compute_media_card_geometry(screen_w, card_y, cfg)
+            {
+                self.draw_media_card(target, cfg, media, geo);
+            }
 
             if let Some(card_rect) = Rect::from_xywh(card_x, card_y, card_w, card_h) {
                 self.draw_card(target, cfg, state, card_rect);
@@ -125,7 +163,14 @@ impl UiRenderer {
         }
     }
 
-    fn draw_clock(&self, target: &mut PixmapMut, cfg: &Config, screen_w: f32, screen_h: f32) {
+    fn draw_clock(
+        &self,
+        target: &mut PixmapMut,
+        cfg: &Config,
+        screen_w: f32,
+        screen_h: f32,
+        has_media: bool,
+    ) {
         let time_str = format_local_time(&cfg.clock.time_format);
         let date_str = format_local_time(&cfg.clock.date_format);
         let subtitle_str = cfg.clock.resolve_subtitle(&cfg.user.default);
@@ -182,7 +227,12 @@ impl UiRenderer {
             }
             "center" => {
                 let card_h = compute_card_height(cfg, false);
-                let center_y = (screen_h - card_h) / 2.0;
+                let media_offset = if has_media {
+                    cfg.media.height + cfg.media.gap
+                } else {
+                    0.0
+                };
+                let center_y = (screen_h - card_h) / 2.0 - media_offset;
                 let extra_sub = if subtitle_str.is_some() {
                     sub_font_size + 10.0
                 } else {
@@ -222,6 +272,221 @@ impl UiRenderer {
             self.font
                 .draw_text(target, sub, sx, sy, sub_font_size, sub_color);
         }
+    }
+
+    fn draw_media_card(
+        &self,
+        target: &mut PixmapMut,
+        cfg: &Config,
+        media: &MediaUiState,
+        geo: MediaCardGeometry,
+    ) {
+        let card_rect = geo.card_rect;
+        let card_bg = parse_color(&cfg.card.background_color, cfg.card.opacity);
+        let mut bg_paint = Paint::default();
+        bg_paint.set_color(card_bg);
+        bg_paint.anti_alias = true;
+
+        let card_path = rounded_rect_path(card_rect, cfg.card.border_radius);
+        target.fill_path(
+            &card_path,
+            &bg_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+
+        let border_color = parse_color(&cfg.card.border_color, cfg.card.border_opacity);
+        let mut border_paint = Paint::default();
+        border_paint.set_color(border_color);
+        border_paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 1.0,
+            ..Default::default()
+        };
+        target.stroke_path(
+            &card_path,
+            &border_paint,
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+
+        let mut text_x = card_rect.x() + 16.0;
+        if let Some(art_rect) = geo.artwork_rect {
+            if let Some(ref art) = self.cached_artwork {
+                target.draw_pixmap(
+                    art_rect.x() as i32,
+                    art_rect.y() as i32,
+                    art.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            } else {
+                let placeholder_bg = parse_color(&cfg.input.background_color, 1.0);
+                let mut ph_paint = Paint::default();
+                ph_paint.set_color(placeholder_bg);
+                ph_paint.anti_alias = true;
+                let ph_path = rounded_rect_path(art_rect, 10.0);
+                target.fill_path(
+                    &ph_path,
+                    &ph_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                let note_color = parse_color(&cfg.appearance.muted_color, 0.75);
+                draw_music_note_icon(target, art_rect, note_color);
+            }
+
+            let art_border = rounded_rect_path(art_rect, 10.0);
+            let mut art_b_paint = Paint::default();
+            art_b_paint.set_color(parse_color(&cfg.card.border_color, 0.25));
+            art_b_paint.anti_alias = true;
+            target.stroke_path(
+                &art_border,
+                &art_b_paint,
+                &Stroke {
+                    width: 1.0,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+
+            text_x = art_rect.x() + art_rect.width() + 12.0;
+        }
+
+        let controls_left = geo.prev_rect.x();
+        let max_text_w = (controls_left - text_x - 10.0).max(40.0);
+
+        let title_size = 14.0;
+        let artist_size = 12.0;
+        let has_artist = !media.artist.trim().is_empty();
+
+        let text_color = parse_color(&cfg.appearance.text_color, 1.0);
+        let muted_color = parse_color(&cfg.appearance.muted_color, 0.88);
+
+        let title_clipped = self.truncate_text_to_width(media.title, title_size, max_text_w, true);
+        if has_artist {
+            let block_h = title_size + 6.0 + artist_size;
+            let ty = (card_rect.y() + (card_rect.height() - block_h) / 2.0).round();
+            self.font
+                .draw_text_bold(target, &title_clipped, text_x, ty, title_size, text_color);
+
+            let artist_clipped =
+                self.truncate_text_to_width(media.artist, artist_size, max_text_w, false);
+            let ay = ty + title_size + 6.0;
+            self.font
+                .draw_text(target, &artist_clipped, text_x, ay, artist_size, muted_color);
+        } else {
+            let ty = (card_rect.y() + (card_rect.height() - title_size) / 2.0).round();
+            self.font
+                .draw_text_bold(target, &title_clipped, text_x, ty, title_size, text_color);
+        }
+
+        let accent = parse_color(&cfg.appearance.accent_color, 1.0);
+        let accent_text = parse_color(&cfg.appearance.accent_text_color, 1.0);
+
+        let draw_btn_bg = |target: &mut PixmapMut, rect: Rect, hover: bool, filled_accent: bool| {
+            let cx = rect.x() + rect.width() / 2.0;
+            let cy = rect.y() + rect.height() / 2.0;
+            let r = rect.width() / 2.0;
+            let mut pb = PathBuilder::new();
+            pb.push_circle(cx, cy, r);
+            if let Some(circle) = pb.finish() {
+                let bg = if filled_accent {
+                    let boost = if hover { 1.12 } else { 1.0 };
+                    Color::from_rgba(
+                        (accent.red() * boost).min(1.0),
+                        (accent.green() * boost).min(1.0),
+                        (accent.blue() * boost).min(1.0),
+                        1.0,
+                    )
+                    .unwrap()
+                } else if hover {
+                    parse_color("#3c3836", 0.95)
+                } else {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.0).unwrap()
+                };
+                if bg.alpha() > 0.0 {
+                    let mut p = Paint::default();
+                    p.set_color(bg);
+                    p.anti_alias = true;
+                    target.fill_path(&circle, &p, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        };
+
+        let prev_alpha = if media.can_go_previous { 0.9 } else { 0.35 };
+        let next_alpha = if media.can_go_next { 0.9 } else { 0.35 };
+        let prev_color = parse_color(
+            &cfg.appearance.text_color,
+            if media.hover_prev && media.can_go_previous {
+                1.0
+            } else {
+                prev_alpha
+            },
+        );
+        let next_color = parse_color(
+            &cfg.appearance.text_color,
+            if media.hover_next && media.can_go_next {
+                1.0
+            } else {
+                next_alpha
+            },
+        );
+
+        draw_btn_bg(
+            target,
+            geo.prev_rect,
+            media.hover_prev && media.can_go_previous,
+            false,
+        );
+        draw_skip_icon(target, geo.prev_rect, false, prev_color);
+
+        draw_btn_bg(
+            target,
+            geo.play_rect,
+            media.hover_play && media.can_toggle,
+            true,
+        );
+        draw_play_pause_icon(target, geo.play_rect, media.is_playing, accent_text);
+
+        draw_btn_bg(
+            target,
+            geo.next_rect,
+            media.hover_next && media.can_go_next,
+            false,
+        );
+        draw_skip_icon(target, geo.next_rect, true, next_color);
+    }
+
+    fn truncate_text_to_width(&self, text: &str, px_size: f32, max_w: f32, bold: bool) -> String {
+        let measure = |s: &str| {
+            if bold {
+                self.font.measure_text_bold(s, px_size).0
+            } else {
+                self.font.measure_text(s, px_size).0
+            }
+        };
+        if measure(text) <= max_w {
+            return text.to_string();
+        }
+        let ellipsis = "...";
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut candidate = out.clone();
+            candidate.push(ch);
+            candidate.push_str(ellipsis);
+            if measure(&candidate) > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push_str(ellipsis);
+        out
     }
 
     fn draw_card(
@@ -702,6 +967,139 @@ impl UiRenderer {
     }
 }
 
+pub fn compute_media_card_geometry(
+    screen_w: f32,
+    card_y: f32,
+    cfg: &Config,
+) -> Option<MediaCardGeometry> {
+    let w = cfg.card.width;
+    let h = cfg.media.height.max(56.0);
+    let x = ((screen_w - w) / 2.0).round();
+    let y = (card_y - cfg.media.gap - h).round().max(8.0);
+    let card_rect = Rect::from_xywh(x, y, w, h)?;
+
+    let pad_x = 14.0;
+    let artwork_rect = if cfg.media.show_artwork {
+        let art_size = cfg.media.artwork_size.min(h - 16.0).max(28.0);
+        let art_y = (y + (h - art_size) / 2.0).round();
+        Rect::from_xywh(x + pad_x, art_y, art_size, art_size)
+    } else {
+        None
+    };
+
+    let btn_size = 32.0;
+    let btn_gap = 6.0;
+    let btn_y = (y + (h - btn_size) / 2.0).round();
+    let next_x = x + w - pad_x - btn_size;
+    let play_x = next_x - btn_gap - btn_size;
+    let prev_x = play_x - btn_gap - btn_size;
+
+    let prev_rect = Rect::from_xywh(prev_x, btn_y, btn_size, btn_size)?;
+    let play_rect = Rect::from_xywh(play_x, btn_y, btn_size, btn_size)?;
+    let next_rect = Rect::from_xywh(next_x, btn_y, btn_size, btn_size)?;
+
+    Some(MediaCardGeometry {
+        card_rect,
+        artwork_rect,
+        prev_rect,
+        play_rect,
+        next_rect,
+    })
+}
+
+fn draw_play_pause_icon(target: &mut PixmapMut, rect: Rect, is_playing: bool, color: Color) {
+    let cx = rect.x() + rect.width() / 2.0;
+    let cy = rect.y() + rect.height() / 2.0;
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+
+    if is_playing {
+        let bar_w = 3.5;
+        let bar_h = 12.0;
+        let gap = 3.5;
+        let left_x = cx - gap / 2.0 - bar_w;
+        let right_x = cx + gap / 2.0;
+        let top_y = cy - bar_h / 2.0;
+        if let Some(r1) = Rect::from_xywh(left_x, top_y, bar_w, bar_h) {
+            let p1 = rounded_rect_path(r1, 1.2);
+            target.fill_path(&p1, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(r2) = Rect::from_xywh(right_x, top_y, bar_w, bar_h) {
+            let p2 = rounded_rect_path(r2, 1.2);
+            target.fill_path(&p2, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    } else {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 4.0, cy - 6.5);
+        pb.line_to(cx + 6.0, cy);
+        pb.line_to(cx - 4.0, cy + 6.5);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_skip_icon(target: &mut PixmapMut, rect: Rect, forward: bool, color: Color) {
+    let cx = rect.x() + rect.width() / 2.0;
+    let cy = rect.y() + rect.height() / 2.0;
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+
+    let dir = if forward { 1.0 } else { -1.0 };
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.0 * dir, cy - 5.0);
+    pb.line_to(cx + 3.0 * dir, cy);
+    pb.line_to(cx - 5.0 * dir, cy + 5.0);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let bar_x = if forward { cx + 3.2 } else { cx - 5.2 };
+    if let Some(bar_rect) = Rect::from_xywh(bar_x, cy - 5.0, 2.0, 10.0) {
+        let bar_path = rounded_rect_path(bar_rect, 0.8);
+        target.fill_path(
+            &bar_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn draw_music_note_icon(target: &mut PixmapMut, rect: Rect, color: Color) {
+    let cx = rect.x() + rect.width() / 2.0;
+    let cy = rect.y() + rect.height() / 2.0;
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx - 4.5, cy + 5.5, 3.2);
+    pb.push_circle(cx + 4.5, cy + 3.5, 3.2);
+    if let Some(heads) = pb.finish() {
+        target.fill_path(&heads, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let stroke = Stroke {
+        width: 2.0,
+        line_cap: LineCap::Round,
+        ..Default::default()
+    };
+    let mut stem = PathBuilder::new();
+    stem.move_to(cx - 2.0, cy + 5.0);
+    stem.line_to(cx - 2.0, cy - 7.5);
+    stem.line_to(cx + 7.0, cy - 9.5);
+    stem.line_to(cx + 7.0, cy + 3.0);
+    if let Some(path) = stem.finish() {
+        target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 pub fn compute_card_height(cfg: &Config, capslock: bool) -> f32 {
     let mut h = cfg.card.padding_y * 2.0;
     if cfg.card.show_avatar {
@@ -998,9 +1396,26 @@ mod tests {
             fade_opacity: 1.0,
             glide: &glide,
             shake: &shake,
+            media: None,
         };
 
         renderer.render_frame(&mut pm, &cfg, &state, true);
+
+        // Verify rendering with active media card
+        let media = MediaUiState {
+            title: "Make Me a Memory (Very Long Title For Truncation Test)",
+            artist: "Grover Washington, Jr.",
+            is_playing: true,
+            can_go_previous: true,
+            can_go_next: true,
+            can_toggle: true,
+            hover_prev: false,
+            hover_play: true,
+            hover_next: false,
+        };
+        let mut media_state = state.clone();
+        media_state.media = Some(&media);
+        renderer.render_frame(&mut pm, &cfg, &media_state, true);
         assert!(pixmap.data().iter().any(|&b| b != 0));
 
         // When fade_opacity is 0.0, output should be fully black.

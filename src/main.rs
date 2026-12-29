@@ -10,6 +10,7 @@ use wayland_client::globals::registry_queue_init;
 
 mod auth;
 mod config;
+mod media;
 mod render;
 mod wayland;
 

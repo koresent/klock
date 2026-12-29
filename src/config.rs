@@ -20,6 +20,8 @@ pub struct Config {
     #[serde(default)]
     pub clock: ClockConfig,
     #[serde(default)]
+    pub media: MediaConfig,
+    #[serde(default)]
     pub keyboard: KeyboardConfig,
 }
 
@@ -496,6 +498,42 @@ fn read_hostname() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_media_gap")]
+    pub gap: f32,
+    #[serde(default = "default_media_height")]
+    pub height: f32,
+    #[serde(default = "default_true")]
+    pub show_artwork: bool,
+    #[serde(default = "default_media_artwork_size")]
+    pub artwork_size: f32,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gap: default_media_gap(),
+            height: default_media_height(),
+            show_artwork: true,
+            artwork_size: default_media_artwork_size(),
+        }
+    }
+}
+
+fn default_media_gap() -> f32 {
+    16.0
+}
+fn default_media_height() -> f32 {
+    76.0
+}
+fn default_media_artwork_size() -> f32 {
+    48.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyboardConfig {
     #[serde(default = "default_true")]
     pub show_capslock_warning: bool,
@@ -701,5 +739,25 @@ monitor:
 
         let default_cfg = Config::default();
         assert_eq!(default_cfg.monitor.target, "primary");
+        assert!(default_cfg.media.enabled);
+        assert_eq!(default_cfg.media.height, 76.0);
+    }
+
+    #[test]
+    fn test_media_config_parsing() {
+        let yaml = r#"
+media:
+  enabled: false
+  gap: 20.0
+  height: 84.0
+  show_artwork: false
+  artwork_size: 56.0
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).expect("YAML parse failed");
+        assert!(!cfg.media.enabled);
+        assert_eq!(cfg.media.gap, 20.0);
+        assert_eq!(cfg.media.height, 84.0);
+        assert!(!cfg.media.show_artwork);
+        assert_eq!(cfg.media.artwork_size, 56.0);
     }
 }
